@@ -185,6 +185,7 @@ bool dhcp_try_parse_802_11(const uint8_t *pkt, int len)
                     else if (olen >= 6 && reqs[4] == 26) strncpy(os_name, "Android", sizeof(os_name) - 1);
                 }
             }
+            if (os_name[0] != '\0') found_any = true;
         }
         opt += 2 + olen;
     }

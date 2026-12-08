@@ -16,6 +16,7 @@
 #include "trident.h"
 #include <SD.h>
 #include <esp_heap_caps.h>
+#include <stdint.h>
 
 /* Stream frame in scanline chunks — only 480 bytes of buffer needed
  * instead of 64KB. Same wire format: JSON header then raw RGB565. */
@@ -81,6 +82,28 @@ static bool json_bool_val(const char *buf, const char *key)
     return strstr(buf, pat) != nullptr;
 }
 
+static bool is_dated_wigle_name(const String &name, uint32_t &collision)
+{
+    const char *text = name.c_str();
+    const size_t len = name.length();
+    if (len < 25 || strncmp(text, "wigle-", 6) != 0 ||
+        text[14] != '-' || !name.endsWith(".csv")) return false;
+    for (size_t i = 6; i < 21; ++i) {
+        if (i != 14 && !isDigit(text[i])) return false;
+    }
+
+    collision = 0;
+    if (len == 25) return true;
+    if (text[21] != '-' || len < 27) return false;
+    for (size_t i = 22; i < len - 4; ++i) {
+        if (!isDigit(text[i])) return false;
+        uint8_t digit = (uint8_t)(text[i] - '0');
+        if (collision > (UINT32_MAX - digit) / 10) return false;
+        collision = collision * 10 + digit;
+    }
+    return len - 4 > 22;
+}
+
 static bool newest_wigle_path(const char *directory, char *out, size_t out_size)
 {
     File dir = SD.open(directory);
@@ -88,6 +111,7 @@ static bool newest_wigle_path(const char *directory, char *out, size_t out_size)
     String best_name;
     bool best_dated = false;
     uint32_t best_uptime = 0;
+    uint32_t best_collision = 0;
     File file;
     while ((file = dir.openNextFile())) {
         String full_name = file.name();
@@ -96,7 +120,8 @@ static bool newest_wigle_path(const char *directory, char *out, size_t out_size)
         String name = slash >= 0 ? full_name.substring(slash + 1) : full_name;
         if (!name.startsWith("wigle-") || !name.endsWith(".csv")) continue;
 
-        bool dated = name.length() > 15 && isDigit(name[6]) && name[14] == '-';
+        uint32_t collision = 0;
+        bool dated = is_dated_wigle_name(name, collision);
         uint32_t uptime = 0;
         if (!dated) {
             int start = name.startsWith("wigle-boot-") ? 11 : 6;
@@ -105,12 +130,15 @@ static bool newest_wigle_path(const char *directory, char *out, size_t out_size)
         bool newer = best_name.isEmpty()
                   || (dated && !best_dated)
                   || (dated == best_dated
-                      && (dated ? strcmp(name.c_str(), best_name.c_str()) > 0
+                      && (dated ? (strncmp(name.c_str() + 6, best_name.c_str() + 6, 15) > 0
+                                   || (strncmp(name.c_str() + 6, best_name.c_str() + 6, 15) == 0
+                                       && collision > best_collision))
                                 : uptime > best_uptime));
         if (newer) {
             best_name = name;
             best_dated = dated;
             best_uptime = uptime;
+            best_collision = collision;
         }
     }
     dir.close();

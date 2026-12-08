@@ -372,6 +372,8 @@ bool c5_begin(void)
     esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
 
     if (s_started) return true;
+    c5_clear_results();
+    s_peer_n = 0;
     s_aps = (c5_ap_t *)malloc(sizeof(c5_ap_t) * MAX_APS);
     s_zbs = (c5_zb_t *)malloc(sizeof(c5_zb_t) * MAX_ZBS);
     s_pmkids = (c5_pmkid_t *)malloc(sizeof(c5_pmkid_t) * MAX_PMKIDS);
@@ -407,9 +409,6 @@ bool c5_begin(void)
         memcpy(pi.peer_addr, BROADCAST_MAC, 6);
         esp_now_add_peer(&pi);
     }
-    s_peer_n = 0;
-    s_ap_n = 0;
-    s_zb_n = 0;
     s_started = true;
     return true;
 }
@@ -418,6 +417,7 @@ void c5_stop(void)
 {
     if (!s_started) return;
     esp_now_deinit();
+    c5_clear_results();
     free(s_aps);    s_aps = nullptr;
     free(s_zbs);    s_zbs = nullptr;
     free(s_pmkids); s_pmkids = nullptr;

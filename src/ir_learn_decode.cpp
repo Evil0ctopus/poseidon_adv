@@ -83,9 +83,11 @@ bool ir_decode_pulses(const uint16_t *timings, uint16_t count, ir_decoded_t *out
     /* 3. Try Sony SIRC (2400us mark + 600us space, 12, 15, or 20 bits) */
     if (in_range(timings[0], 2400, 500) && in_range(timings[1], 600, 250)) {
         uint32_t data = 0;
-        int nbits = (count - 2) / 2;
-        if (nbits >= 12) {
-            if (nbits > 20) nbits = 20;
+        int nbits = (count - 1) / 2;
+        bool has_terminal_space = count == (uint16_t)(2 * nbits + 2);
+        bool supported_length = (nbits == 12 || nbits == 15 || nbits == 20) &&
+                                (count == (uint16_t)(2 * nbits + 1) || has_terminal_space);
+        if (supported_length) {
             bool ok = true;
             for (int i = 0; i < nbits; ++i) {
                 uint16_t mark = timings[2 + i * 2];
@@ -95,6 +97,10 @@ bool ir_decode_pulses(const uint16_t *timings, uint16_t count, ir_decoded_t *out
                     /* 0 bit */
                 } else {
                     ok = false; break;
+                }
+                if (i < nbits - 1 && !in_range(timings[3 + i * 2], 600, 250)) {
+                    ok = false;
+                    break;
                 }
             }
             if (ok) {

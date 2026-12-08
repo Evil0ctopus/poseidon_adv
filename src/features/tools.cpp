@@ -273,6 +273,13 @@ static char morse_decode_symbol(const char *sym)
     return '?';
 }
 
+static bool record_morse_chunk(int16_t *buf, size_t count, uint32_t sample_rate)
+{
+    if (!M5Cardputer.Mic.record(buf, count, sample_rate)) return false;
+    while (M5Cardputer.Mic.isRecording()) delay(1);
+    return true;
+}
+
 /* Listen through the mic, decode incoming on/off tone timing as Morse,
  * and show the live symbol buffer + decoded text. Unit length (dot ms)
  * is adaptive: it tracks the shortest recent "on" pulse so it keeps up
@@ -304,22 +311,26 @@ void feat_tool_morse_listen(void)
     static int16_t buf[CHUNK_N];
 
     /* Brief noise-floor calibration: average RMS over ~300ms of silence. */
-    long noise_sum = 0;
+    uint64_t noise_sum = 0;
     int  noise_n = 0;
     for (int i = 0; i < 15; ++i) {
-        if (!M5Cardputer.Mic.record(buf, CHUNK_N, mcfg.sample_rate)) { delay(20); continue; }
-        long sq = 0;
-        for (int j = 0; j < CHUNK_N; ++j) sq += (long)buf[j] * buf[j];
-        noise_sum += (long)sqrt((double)sq / CHUNK_N);
+        if (!record_morse_chunk(buf, CHUNK_N, mcfg.sample_rate)) { delay(20); continue; }
+        uint64_t sq = 0;
+        for (int j = 0; j < CHUNK_N; ++j) {
+            int64_t sample = buf[j];
+            sq += (uint64_t)(sample * sample);
+        }
+        noise_sum += (uint32_t)sqrt((double)sq / CHUNK_N);
         noise_n++;
     }
-    long noise_floor = noise_n ? (noise_sum / noise_n) : 40;
-    long on_thresh   = noise_floor * 4 + 200;
+    uint32_t noise_floor = noise_n ? (uint32_t)(noise_sum / noise_n) : 40;
+    uint32_t on_thresh   = noise_floor * 4 + 200;
 
     uint32_t unit_ms   = 100;   /* adaptive dot length, seeded with a guess */
     bool     tone_on   = false;
     uint32_t edge_ms    = millis();
-    bool     gap_handled = true;   /* avoids double-counting the same silence gap */
+    bool     letter_finalized = false;
+    bool     word_gap_handled = false;
 
     char sym[8]  = {0}; int sym_n = 0;
     char text[48] = {0}; int text_n = 0;
@@ -327,38 +338,49 @@ void feat_tool_morse_listen(void)
     char shown_sym[8] = "";
     char shown_text[48] = "";
 
+    auto finalize_gap = [&](uint32_t gap) {
+        if (sym_n > 0 && !letter_finalized && gap > unit_ms * 2) {
+            char c = morse_decode_symbol(sym);
+            if (c && text_n < (int)sizeof(text) - 1) text[text_n++] = c;
+            text[text_n] = 0;
+            sym_n = 0; sym[0] = 0;
+            letter_finalized = true;
+        }
+        if (letter_finalized && !word_gap_handled && gap > unit_ms * 5) {
+            if (text_n > 0 && text[text_n - 1] != ' ' &&
+                text_n < (int)sizeof(text) - 1) {
+                text[text_n++] = ' ';
+                text[text_n] = 0;
+            }
+            word_gap_handled = true;
+        }
+    };
+
     while (true) {
         uint16_t k = input_poll();
         if (k == PK_ESC) break;
-        if (k == 'c' || k == 'C') { text_n = 0; text[0] = 0; sym_n = 0; sym[0] = 0; }
+        if (k == 'c' || k == 'C') {
+            text_n = 0; text[0] = 0; sym_n = 0; sym[0] = 0;
+            letter_finalized = false;
+            word_gap_handled = true;
+        }
 
-        if (!M5Cardputer.Mic.record(buf, CHUNK_N, mcfg.sample_rate)) { delay(10); continue; }
-        long sq = 0;
-        for (int j = 0; j < CHUNK_N; ++j) sq += (long)buf[j] * buf[j];
-        long rms = (long)sqrt((double)sq / CHUNK_N);
+        if (!record_morse_chunk(buf, CHUNK_N, mcfg.sample_rate)) { delay(10); continue; }
+        uint64_t sq = 0;
+        for (int j = 0; j < CHUNK_N; ++j) {
+            int64_t sample = buf[j];
+            sq += (uint64_t)(sample * sample);
+        }
+        uint32_t rms = (uint32_t)sqrt((double)sq / CHUNK_N);
         bool now_on = rms > on_thresh;
         uint32_t now = millis();
 
         if (now_on && !tone_on) {
             /* rising edge: the silence before it just ended */
             uint32_t gap = now - edge_ms;
-            if (!gap_handled && sym_n > 0) {
-                if (gap > unit_ms * 5) {                 /* word gap */
-                    char c = morse_decode_symbol(sym);
-                    if (c && text_n < (int)sizeof(text) - 2) text[text_n++] = c;
-                    if (text_n < (int)sizeof(text) - 2) text[text_n++] = ' ';
-                    text[text_n] = 0;
-                    sym_n = 0; sym[0] = 0;
-                } else if (gap > unit_ms * 2) {           /* letter gap */
-                    char c = morse_decode_symbol(sym);
-                    if (c && text_n < (int)sizeof(text) - 1) text[text_n++] = c;
-                    text[text_n] = 0;
-                    sym_n = 0; sym[0] = 0;
-                }
-            }
+            finalize_gap(gap);
             tone_on = true;
             edge_ms = now;
-            gap_handled = true;
         } else if (!now_on && tone_on) {
             /* falling edge: the tone before it just ended -> classify dot/dash */
             uint32_t dur = now - edge_ms;
@@ -374,7 +396,11 @@ void feat_tool_morse_listen(void)
             }
             tone_on = false;
             edge_ms = now;
-            gap_handled = false;
+            letter_finalized = false;
+            word_gap_handled = false;
+        } else if (!now_on && !tone_on) {
+            uint32_t gap = now - edge_ms;
+            finalize_gap(gap);
         }
 
         if (strcmp(sym, shown_sym) != 0 || strcmp(text, shown_text) != 0) {

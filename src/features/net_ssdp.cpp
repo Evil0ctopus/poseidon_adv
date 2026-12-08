@@ -37,6 +37,16 @@ struct ssdp_dev_t {
 static ssdp_dev_t s_dev[MAX_DEV];
 static int s_dev_n = 0;
 
+static void csv_write_quoted(File &file, const char *value)
+{
+    file.print('"');
+    for (const char *p = value ? value : ""; *p; ++p) {
+        if (*p == '"') file.print('"');
+        file.print(*p);
+    }
+    file.print('"');
+}
+
 static const char *MSEARCH =
     "M-SEARCH * HTTP/1.1\r\n"
     "HOST: 239.255.255.250:1900\r\n"
@@ -278,10 +288,22 @@ void feat_net_ssdp(void)
                 if (f) {
                     f.println("ip,friendly,manufacturer,model,model_number,device_type,location,presentation_url");
                     for (int i = 0; i < s_dev_n; ++i) {
-                        f.printf("%s,\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"\n",
-                                 s_dev[i].ip, s_dev[i].friendly, s_dev[i].manufacturer,
-                                 s_dev[i].model, s_dev[i].model_number, s_dev[i].device_type,
-                                 s_dev[i].location, s_dev[i].pres_url);
+                        f.print(s_dev[i].ip);
+                        f.print(',');
+                        csv_write_quoted(f, s_dev[i].friendly);
+                        f.print(',');
+                        csv_write_quoted(f, s_dev[i].manufacturer);
+                        f.print(',');
+                        csv_write_quoted(f, s_dev[i].model);
+                        f.print(',');
+                        csv_write_quoted(f, s_dev[i].model_number);
+                        f.print(',');
+                        csv_write_quoted(f, s_dev[i].device_type);
+                        f.print(',');
+                        csv_write_quoted(f, s_dev[i].location);
+                        f.print(',');
+                        csv_write_quoted(f, s_dev[i].pres_url);
+                        f.println();
                     }
                     f.close();
                     sfx_capture();

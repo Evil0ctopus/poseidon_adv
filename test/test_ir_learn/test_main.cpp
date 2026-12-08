@@ -12,6 +12,18 @@ static const ir_edge_pair_t FRAME[] = {
     { 560, 1,    0, 0},   /* second duration 0 = end of frame */
 };
 
+static uint16_t make_sirc(uint16_t *timings, int bits, bool trailing_space)
+{
+    timings[0] = 2400;
+    timings[1] = 600;
+    for (int i = 0; i < bits; ++i) {
+        timings[2 + i * 2] = 600;
+        if (i < bits - 1) timings[3 + i * 2] = 600;
+    }
+    if (trailing_space) timings[2 + bits * 2] = 5000;
+    return (uint16_t)(2 + bits * 2 - (trailing_space ? 0 : 1));
+}
+
 void setUp(void) {}
 void tearDown(void) {}
 
@@ -34,9 +46,41 @@ static void test_truncation(void) {
     TEST_ASSERT_EQUAL_UINT16( 560, out[2]);
 }
 
+static void test_sirc_supported_lengths_and_final_mark(void) {
+    const int bit_lengths[] = {12, 15, 20};
+    uint16_t timings[42];
+    ir_decoded_t decoded;
+    for (int bits : bit_lengths) {
+        for (int trailing = 0; trailing <= 1; ++trailing) {
+            uint16_t count = make_sirc(timings, bits, trailing != 0);
+            TEST_ASSERT_TRUE(ir_decode_pulses(timings, count, &decoded));
+            TEST_ASSERT_EQUAL(IR_PROTO_SONY, decoded.proto);
+            TEST_ASSERT_EQUAL_UINT8(bits, decoded.bits);
+        }
+    }
+}
+
+static void test_sirc_rejects_bad_length_and_inter_bit_space(void) {
+    uint16_t timings[42];
+    ir_decoded_t decoded;
+
+    uint16_t count = make_sirc(timings, 13, false);
+    TEST_ASSERT_FALSE(ir_decode_pulses(timings, count, &decoded));
+
+    count = make_sirc(timings, 12, true);
+    timings[3] = 3000;
+    TEST_ASSERT_FALSE(ir_decode_pulses(timings, count, &decoded));
+
+    count = make_sirc(timings, 12, true);
+    timings[count - 1] = 5000;
+    TEST_ASSERT_TRUE(ir_decode_pulses(timings, count, &decoded));
+}
+
 int main(int, char **) {
     UNITY_BEGIN();
     RUN_TEST(test_flatten);
     RUN_TEST(test_truncation);
+    RUN_TEST(test_sirc_supported_lengths_and_final_mark);
+    RUN_TEST(test_sirc_rejects_bad_length_and_inter_bit_space);
     return UNITY_END();
 }

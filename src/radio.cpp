@@ -224,16 +224,13 @@ static void teardown_current(void)
 bool radio_switch(radio_domain_t target)
 {
     if (target == s_active) return true;
-    radio_domain_t previous = s_active;
     teardown_current();
     if (target == RADIO_NONE) return true;
 
-    /* BLE needs roughly 60 KB of internal heap for controller + NimBLE
-     * startup. Wi-Fi normally stays stopped-but-initialized to avoid
-     * fragmentation between Wi-Fi features, but that retained driver state
-     * makes a Wi-Fi -> BLE transition fail with ESP_ERR_NO_MEM. Release the
-     * Wi-Fi driver only for this cross-domain transition. */
-    if (target == RADIO_BLE && previous == RADIO_WIFI) {
+    /* A stopped Wi-Fi driver can remain resident even after the active
+     * domain changes to RADIO_NONE. BLE needs roughly 60 KB of internal
+     * heap, so release any retained Wi-Fi state before entering BLE. */
+    if (target == RADIO_BLE) {
         wifi_release_driver();
     }
 
