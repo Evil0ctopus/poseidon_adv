@@ -111,7 +111,13 @@ void setup()
      * hats: NSS reads as deselected, and a weak pull does not clamp
      * GDO0 once the CC1101 is actively driving the net. */
     pinMode(CC1101_GDO0, INPUT_PULLUP);
-    M5Cardputer.Display.setRotation(1);  /* landscape, keyboard at the bottom */
+    /* M5GFX <0.2.24 uses rotation_offset=0 (needs rotation=1 for 240x135);
+     * M5GFX >=0.2.24 (Adv) and >=0.3.0 (Adv + K126) set rotation_offset=1,
+     * initial=0 (already 240x135 landscape; calling setRotation(1) rotates
+     * 90 deg into 135x240 portrait and clips the right 105 px). */
+    if (M5Cardputer.Display.width() < M5Cardputer.Display.height()) {
+        M5Cardputer.Display.setRotation(1);
+    }
     Serial.begin(115200);
     hb_install_esp_query();
     heap_census();

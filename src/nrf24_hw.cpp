@@ -2,6 +2,7 @@
  * nrf24_hw.cpp — nRF24L01+ init/teardown for Hydra RF Cap 424.
  */
 #include "nrf24_hw.h"
+#include "c5_uart.h"
 #include "cc1101_hw.h"
 #include "sd_helper.h"
 #include "gps.h"
@@ -29,6 +30,7 @@ void nrf24_park_others(void)
 bool nrf24_begin(void)
 {
     if (s_up) nrf24_end();
+    c5_uart_release();
     nrf24_park_others();
 
     /* The SD card is optional, but its HSPI pins are shared with this hat. */

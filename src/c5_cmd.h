@@ -221,6 +221,7 @@ void c5_peer_name_copy(int idx, char *out, int max);
 
 /* Existing command senders. */
 uint16_t c5_cmd_scan_5g(uint16_t duration_ms);
+uint16_t c5_cmd_scan_2g(uint16_t duration_ms);
 uint16_t c5_cmd_scan_zb(uint8_t channel);
 uint16_t c5_cmd_stop(void);
 uint16_t c5_cmd_ping(void);

@@ -7,6 +7,7 @@
  * during RadioLib transactions.
  */
 #include "lora_hw.h"
+#include "c5_uart.h"
 #include "sd_helper.h"
 #include "cc1101_hw.h"
 #include "nrf24_hw.h"
@@ -115,6 +116,7 @@ static void lora_rf_switch(bool on)
 int lora_begin(const lora_config_t &cfg)
 {
     if (s_up) lora_end();
+    c5_uart_release();
 
     /* Make sure the shared HSPI bus is actually up before we hand
      * sd_get_spi() to RadioLib. sd_mount() is idempotent — if SD was

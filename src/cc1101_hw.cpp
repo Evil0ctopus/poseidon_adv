@@ -2,6 +2,7 @@
  * cc1101_hw.cpp — CC1101 init/teardown for Hydra RF Cap 424.
  */
 #include "cc1101_hw.h"
+#include "c5_uart.h"
 #include "nrf24_hw.h"   /* NRF24_CS — deselect the nRF24 while CC1101 owns the bus */
 #include "sd_helper.h"
 #include "gps.h"
@@ -46,6 +47,7 @@ void cc1101_park_others(void)
 bool cc1101_begin(float freq_mhz)
 {
     if (s_up) cc1101_end();
+    c5_uart_release();
     cc1101_park_others();
 
     /* The SD card is optional, but its HSPI pins are shared with this hat. */
