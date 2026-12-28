@@ -10,14 +10,17 @@
  * Auto-adds any new sender to esp_now peer list so we can reply.
  */
 #include "c5_cmd.h"
+#include "c5_uart.h"
 #include <WiFi.h>
 #include <esp_wifi.h>
 #include <esp_now.h>
 #include <esp_system.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <string.h>
 
 #define MAX_PEERS 4
-#define MAX_APS   32
+#define MAX_APS   64
 #define MAX_ZBS   16
 #define MAX_PMKIDS 8
 
@@ -80,7 +83,30 @@ static volatile uint32_t s_dbg_raw_ap_records = 0;
 
 static volatile uint16_t s_next_seq = 1;
 static volatile bool     s_started = false;
+static volatile bool     s_espnow_up = false;
+static volatile bool     s_buffers_up = false;
+static bool              s_uart_cbs_set = false;
+static portMUX_TYPE      s_buf_init_mux = portMUX_INITIALIZER_UNLOCKED;
+static StaticSemaphore_t s_buf_mtx_storage;
+static SemaphoreHandle_t s_buf_mtx = nullptr;
 static const uint8_t BROADCAST_MAC[6] = { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF };
+
+static SemaphoreHandle_t buffer_lifecycle_mutex(void)
+{
+    SemaphoreHandle_t h = nullptr;
+    portENTER_CRITICAL(&s_buf_init_mux);
+    if (!s_buf_mtx) {
+        s_buf_mtx = xSemaphoreCreateMutexStatic(&s_buf_mtx_storage);
+    }
+    h = s_buf_mtx;
+    portEXIT_CRITICAL(&s_buf_init_mux);
+    return h;
+}
+
+static bool is_uart_sentinel_mac(const uint8_t *mac)
+{
+    return mac && memcmp(mac, C5_UART_SENTINEL_MAC, 6) == 0;
+}
 
 static int find_peer(const uint8_t *mac)
 {
@@ -89,8 +115,242 @@ static int find_peer(const uint8_t *mac)
     return -1;
 }
 
+static int count_wireless_peers_locked(void)
+{
+    int n = 0;
+    for (int i = 0; i < s_peer_n; ++i) {
+        if (!is_uart_sentinel_mac(s_peers[i].mac)) n++;
+    }
+    return n;
+}
+
+static void free_result_buffers(void)
+{
+    SemaphoreHandle_t bm = buffer_lifecycle_mutex();
+    xSemaphoreTake(bm, portMAX_DELAY);
+
+    c5_ap_t         *old_aps    = nullptr;
+    c5_zb_t         *old_zbs    = nullptr;
+    c5_pmkid_t      *old_pmkids = nullptr;
+    c5_hs_t         *old_hss    = nullptr;
+    c5_sta_t        *old_stas   = nullptr;
+    c5_probe_t      *old_probes = nullptr;
+    c5_deauth_hit_t *old_dhits  = nullptr;
+
+    /* Detach pointers atomically under s_mux before calling free() so no
+     * concurrent callback on the other core can dereference freed memory. */
+    portENTER_CRITICAL(&s_mux);
+    old_aps    = s_aps;    s_aps    = nullptr; s_ap_n    = 0;
+    old_zbs    = s_zbs;    s_zbs    = nullptr; s_zb_n    = 0;
+    old_pmkids = s_pmkids; s_pmkids = nullptr; s_pmkid_n = 0;
+    old_hss    = s_hss;    s_hss    = nullptr; s_hs_n    = 0;
+    old_stas   = s_stas;   s_stas   = nullptr; s_sta_n   = 0;
+    old_probes = s_probes; s_probes = nullptr; s_probe_n = 0;
+    old_dhits  = s_dhits;  s_dhits  = nullptr; s_dhit_n  = 0;
+    s_spectrum_valid = false;
+    s_buffers_up = false;
+    portEXIT_CRITICAL(&s_mux);
+
+    free(old_aps);
+    free(old_zbs);
+    free(old_pmkids);
+    free(old_hss);
+    free(old_stas);
+    free(old_probes);
+    free(old_dhits);
+
+    xSemaphoreGive(bm);
+}
+
+static bool ensure_result_buffers(void)
+{
+    SemaphoreHandle_t bm = buffer_lifecycle_mutex();
+    xSemaphoreTake(bm, portMAX_DELAY);
+
+    portENTER_CRITICAL(&s_mux);
+    const bool already = (s_buffers_up && s_aps != nullptr);
+    portEXIT_CRITICAL(&s_mux);
+    if (already) {
+        xSemaphoreGive(bm);
+        return true;
+    }
+
+    c5_ap_t         *new_aps    = (c5_ap_t *)malloc(sizeof(c5_ap_t) * MAX_APS);
+    c5_zb_t         *new_zbs    = (c5_zb_t *)malloc(sizeof(c5_zb_t) * MAX_ZBS);
+    c5_pmkid_t      *new_pmkids = (c5_pmkid_t *)malloc(sizeof(c5_pmkid_t) * MAX_PMKIDS);
+    c5_hs_t         *new_hss    = (c5_hs_t *)malloc(sizeof(c5_hs_t) * MAX_HSS);
+    c5_sta_t        *new_stas   = (c5_sta_t *)malloc(sizeof(c5_sta_t) * MAX_STAS);
+    c5_probe_t      *new_probes = (c5_probe_t *)malloc(sizeof(c5_probe_t) * MAX_PROBES);
+    c5_deauth_hit_t *new_dhits  = (c5_deauth_hit_t *)malloc(sizeof(c5_deauth_hit_t) * MAX_DHITS);
+
+    if (!new_aps || !new_zbs || !new_pmkids || !new_hss ||
+        !new_stas || !new_probes || !new_dhits) {
+        free(new_aps);
+        free(new_zbs);
+        free(new_pmkids);
+        free(new_hss);
+        free(new_stas);
+        free(new_probes);
+        free(new_dhits);
+        xSemaphoreGive(bm);
+        return false;
+    }
+
+    portENTER_CRITICAL(&s_mux);
+    s_aps    = new_aps;    s_ap_n    = 0;
+    s_zbs    = new_zbs;    s_zb_n    = 0;
+    s_pmkids = new_pmkids; s_pmkid_n = 0;
+    s_hss    = new_hss;    s_hs_n    = 0;
+    s_stas   = new_stas;   s_sta_n   = 0;
+    s_probes = new_probes; s_probe_n = 0;
+    s_dhits  = new_dhits;  s_dhit_n  = 0;
+    s_spectrum_valid = false;
+    s_dbg_resp_ap_frames = 0;
+    s_dbg_raw_ap_records = 0;
+    s_buffers_up = true;
+    portEXIT_CRITICAL(&s_mux);
+
+    xSemaphoreGive(bm);
+    return true;
+}
+
+static void uart_on_node_update(const c5p_node_info_t &info, uint32_t rtt_ms)
+{
+    (void)rtt_ms;
+    if (!ensure_result_buffers()) return;
+    c5_hello_t h = {};
+    c5p_fill_posei_hello(info, &h);
+    const uint32_t now = millis();
+
+    portENTER_CRITICAL(&s_mux);
+    int idx = find_peer(C5_UART_SENTINEL_MAC);
+    if (idx < 0) {
+        if (s_peer_n < MAX_PEERS) {
+            idx = s_peer_n;
+            memset(&s_peers[idx], 0, sizeof(s_peers[idx]));
+            memcpy(s_peers[idx].mac, C5_UART_SENTINEL_MAC, 6);
+            s_peer_n = idx + 1;
+        } else {
+            /* Wrap-safe age comparison to evict the stalest wireless slot. */
+            int victim = 0;
+            uint32_t best_age = now - s_peers[0].last_seen;
+            for (int i = 1; i < s_peer_n; ++i) {
+                uint32_t age = now - s_peers[i].last_seen;
+                if (age > best_age) {
+                    best_age = age;
+                    victim = i;
+                }
+            }
+            idx = victim;
+            memset(&s_peers[idx], 0, sizeof(s_peers[idx]));
+            memcpy(s_peers[idx].mac, C5_UART_SENTINEL_MAC, 6);
+        }
+    }
+    strncpy(s_peers[idx].name, h.name, sizeof(s_peers[idx].name) - 1);
+    s_peers[idx].name[sizeof(s_peers[idx].name) - 1] = '\0';
+    s_peers[idx].has_5g         = h.has_5g;
+    s_peers[idx].has_ieee802154 = h.has_ieee802154;
+    s_peers[idx].last_seen      = now;
+    portEXIT_CRITICAL(&s_mux);
+}
+
+static void uart_on_node_offline(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    int idx = find_peer(C5_UART_SENTINEL_MAC);
+    if (idx >= 0) {
+        s_peers[idx] = s_peers[s_peer_n - 1];
+        s_peer_n--;
+    }
+    portEXIT_CRITICAL(&s_mux);
+}
+
+static void uart_on_ap_record(const c5p_ap_data_t &rec)
+{
+    c5_ap_t ap = {};
+    c5p_fill_posei_ap(rec, &ap);
+    const uint32_t now = millis();
+
+    portENTER_CRITICAL(&s_mux);
+    if (!s_aps) {
+        portEXIT_CRITICAL(&s_mux);
+        return;
+    }
+    s_dbg_raw_ap_records++;
+    s_last_status_frames++;
+    s_last_status_channel = ap.channel;
+
+    int uidx = find_peer(C5_UART_SENTINEL_MAC);
+    if (uidx >= 0) s_peers[uidx].last_seen = now;
+
+    bool dup = false;
+    for (int j = 0; j < s_ap_n; ++j) {
+        if (memcmp(s_aps[j].bssid, ap.bssid, 6) == 0) {
+            if (ap.rssi > s_aps[j].rssi) s_aps[j].rssi = ap.rssi;
+            s_aps[j].channel = ap.channel;
+            s_aps[j].auth    = ap.auth;
+            s_aps[j].is_5g   = ap.is_5g;
+            if (s_aps[j].ssid[0] == '\0' && ap.ssid[0] != '\0') {
+                memcpy(s_aps[j].ssid, ap.ssid, sizeof(s_aps[j].ssid));
+            }
+            dup = true;
+            break;
+        }
+    }
+    if (!dup) {
+        if (s_ap_n < MAX_APS) {
+            s_aps[s_ap_n++] = ap;
+        } else if (ap.is_5g) {
+            /* Prefer replacing the weakest 2.4 GHz row so 5 GHz records never starve. */
+            int victim = -1;
+            int8_t weakest = 0;
+            for (int j = 0; j < s_ap_n; ++j) {
+                if (!s_aps[j].is_5g && (victim < 0 || s_aps[j].rssi < weakest)) {
+                    victim = j;
+                    weakest = s_aps[j].rssi;
+                }
+            }
+            if (victim >= 0) s_aps[victim] = ap;
+        }
+    }
+    portEXIT_CRITICAL(&s_mux);
+}
+
+static void uart_on_scan_done(uint32_t total_count)
+{
+    (void)total_count;
+    portENTER_CRITICAL(&s_mux);
+    s_dbg_resp_ap_frames++;
+    int uidx = find_peer(C5_UART_SENTINEL_MAC);
+    if (uidx >= 0) s_peers[uidx].last_seen = millis();
+    portEXIT_CRITICAL(&s_mux);
+}
+
+static void register_uart_callbacks_once(void)
+{
+    if (s_uart_cbs_set) return;
+    c5_uart_callbacks_t cbs = {};
+    cbs.on_node_update  = uart_on_node_update;
+    cbs.on_node_offline = uart_on_node_offline;
+    cbs.on_ap_record    = uart_on_ap_record;
+    cbs.on_scan_done    = uart_on_scan_done;
+    c5_uart_set_callbacks(cbs);
+    s_uart_cbs_set = true;
+}
+
+static void service_uart_backend(bool allow_lazy_probe)
+{
+    register_uart_callbacks_once();
+    if (allow_lazy_probe && !c5_uart_was_probed() && c5_uart_can_touch_pins()) {
+        (void)c5_uart_probe();
+    } else {
+        c5_uart_poll();
+    }
+}
+
 static void ensure_peer(const uint8_t *mac)
 {
+    if (is_uart_sentinel_mac(mac)) return;
     if (!esp_now_is_peer_exist(mac)) {
         esp_now_peer_info_t pi = {};
         memcpy(pi.peer_addr, mac, 6);
@@ -137,6 +397,7 @@ static void handle_resp_ap(const c5_msg_t *m)
     int count = m->payload_len / sizeof(c5_ap_t);
     const c5_ap_t *src = (const c5_ap_t *)m->payload;
     portENTER_CRITICAL(&s_mux);
+    if (!s_aps) { portEXIT_CRITICAL(&s_mux); return; }
     s_dbg_resp_ap_frames++;
     s_dbg_raw_ap_records += count;
     for (int i = 0; i < count && s_ap_n < MAX_APS; ++i) {
@@ -153,6 +414,7 @@ static void handle_resp_zb(const c5_msg_t *m)
 {
     if (m->payload_len < (int)sizeof(c5_zb_t)) return;
     portENTER_CRITICAL(&s_mux);
+    if (!s_zbs) { portEXIT_CRITICAL(&s_mux); return; }
     if (s_zb_n >= MAX_ZBS) {
         memmove(s_zbs, s_zbs + 1, sizeof(c5_zb_t) * (MAX_ZBS - 1));
         s_zb_n = MAX_ZBS - 1;
@@ -166,6 +428,7 @@ static void handle_resp_pmkid(const c5_msg_t *m)
     if (m->payload_len < (int)sizeof(c5_pmkid_t)) return;
     const c5_pmkid_t *p = (const c5_pmkid_t *)m->payload;
     portENTER_CRITICAL(&s_mux);
+    if (!s_pmkids) { portEXIT_CRITICAL(&s_mux); return; }
     /* Dedup by (bssid, sta, pmkid). */
     for (int i = 0; i < s_pmkid_n; ++i) {
         if (memcmp(s_pmkids[i].bssid, p->bssid, 6) == 0 &&
@@ -188,6 +451,7 @@ static void handle_resp_hs(const c5_msg_t *m)
     if (m->payload_len < (int)sizeof(c5_hs_t)) return;
     const c5_hs_t *h = (const c5_hs_t *)m->payload;
     portENTER_CRITICAL(&s_mux);
+    if (!s_hss) { portEXIT_CRITICAL(&s_mux); return; }
     /* Dedup by (bssid, sta, anonce-tail) — same handshake won't land twice. */
     for (int i = 0; i < s_hs_n; ++i) {
         if (memcmp(s_hss[i].bssid, h->bssid, 6) == 0 &&
@@ -214,6 +478,7 @@ static void handle_resp_sta(const c5_msg_t *m)
     if (m->payload_len < (int)sizeof(c5_sta_t)) return;
     const c5_sta_t *s = (const c5_sta_t *)m->payload;
     portENTER_CRITICAL(&s_mux);
+    if (!s_stas) { portEXIT_CRITICAL(&s_mux); return; }
     /* Dedup by (sta, bssid). */
     for (int i = 0; i < s_sta_n; ++i) {
         if (memcmp(s_stas[i].sta,   s->sta,   6) == 0 &&
@@ -239,6 +504,7 @@ static void handle_resp_probe(const c5_msg_t *m)
      * below or in the stored copy used by later dedup passes. */
     uint8_t ssid_len = p->ssid_len > 32 ? 32 : p->ssid_len;
     portENTER_CRITICAL(&s_mux);
+    if (!s_probes) { portEXIT_CRITICAL(&s_mux); return; }
     /* Dedup by (src, ssid). */
     for (int i = 0; i < s_probe_n; ++i) {
         if (memcmp(s_probes[i].src, p->src, 6) == 0 &&
@@ -263,6 +529,7 @@ static void handle_resp_deauth_hit(const c5_msg_t *m)
     if (m->payload_len < (int)sizeof(c5_deauth_hit_t)) return;
     const c5_deauth_hit_t *d = (const c5_deauth_hit_t *)m->payload;
     portENTER_CRITICAL(&s_mux);
+    if (!s_dhits) { portEXIT_CRITICAL(&s_mux); return; }
     if (s_dhit_n >= MAX_DHITS) {
         memmove(s_dhits, s_dhits + 1, sizeof(c5_deauth_hit_t) * (MAX_DHITS - 1));
         s_dhit_n = MAX_DHITS - 1;
@@ -345,86 +612,67 @@ static void on_recv(const uint8_t *mac, const uint8_t *data, int len)
 
 bool c5_begin(void)
 {
+    register_uart_callbacks_once();
+    if (!ensure_result_buffers()) return false;
+
+    /* Probe wired Scout Cap on UART2 first (idempotent, read-only C5+IDENT). */
+    const bool wired_online = c5_uart_probe();
+
+    int wireless_peers = 0;
+    portENTER_CRITICAL(&s_mux);
+    wireless_peers = count_wireless_peers_locked();
+    portEXIT_CRITICAL(&s_mux);
+
     /* ESP-NOW requires WiFi up. Check via raw IDF — WiFi.getMode()
      * reads Arduino's tracked state, which is OFF when WiFi was inited
      * via raw esp_wifi_init (e.g. Triton's wifi_lean_sta_init). Calling
      * WiFi.mode(WIFI_STA) in that case double-creates the default STA
      * netif and asserts in esp_netif_create_default_wifi_sta. */
     wifi_mode_t cur = WIFI_MODE_NULL;
-    if (esp_wifi_get_mode(&cur) != ESP_OK) {
+    const bool wifi_already_up = (esp_wifi_get_mode(&cur) == ESP_OK);
+    if (!wifi_already_up) {
         WiFi.mode(WIFI_STA);
     }
 
-    /* Pin to channel 1 so ESP-NOW RX matches the C5's broadcast channel.
-     * A prior WiFi scan / attack can leave the driver on any channel 1-13;
-     * without forcing the lock we'd silently miss HELLOs from the C5.
-     * C5 also pins to channel 1 on boot. Always re-apply even if already
-     * started — entering the C5 menu from another WiFi feature needs this.
-     *
-     * POS-AUDIT-263 / net-001 INVARIANT: c5_begin() is the only legal
-     * entry point into ch1-pinned mode. Concurrent mesh / wardrive /
-     * hop_task workers SHOULD NOT be running when this fires — the
-     * radio_switch(RADIO_WIFI) at the feature entry above is the
-     * agreed serialisation point. If a worker is mid-hop when c5_begin
-     * runs, it will miss the next 1-2 channel changes (cosmetic glitch
-     * in scan stats) but recover at its next iteration. Anyone adding
-     * a parallel channel-hopping path must read this comment first. */
-    esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+    /* Pin to channel 1 for wireless ESP-NOW peers unless a wired Scout Cap is
+     * online with zero wireless peers on an already-hopping Wi-Fi session
+     * (e.g. WiFi Wardriving's hop_task). */
+    if (!(wired_online && wireless_peers == 0 && wifi_already_up)) {
+        esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+    }
 
     if (s_started) return true;
-    c5_clear_results();
-    s_peer_n = 0;
-    s_aps = (c5_ap_t *)malloc(sizeof(c5_ap_t) * MAX_APS);
-    s_zbs = (c5_zb_t *)malloc(sizeof(c5_zb_t) * MAX_ZBS);
-    s_pmkids = (c5_pmkid_t *)malloc(sizeof(c5_pmkid_t) * MAX_PMKIDS);
-    s_hss = (c5_hs_t *)malloc(sizeof(c5_hs_t) * MAX_HSS);
-    s_stas = (c5_sta_t *)malloc(sizeof(c5_sta_t) * MAX_STAS);
-    s_probes = (c5_probe_t *)malloc(sizeof(c5_probe_t) * MAX_PROBES);
-    s_dhits = (c5_deauth_hit_t *)malloc(sizeof(c5_deauth_hit_t) * MAX_DHITS);
-    if (!s_aps || !s_zbs || !s_pmkids || !s_hss || !s_stas || !s_probes || !s_dhits) {
-        free(s_aps);    s_aps = nullptr;
-        free(s_zbs);    s_zbs = nullptr;
-        free(s_pmkids); s_pmkids = nullptr;
-        free(s_hss);    s_hss = nullptr;
-        free(s_stas);   s_stas = nullptr;
-        free(s_probes); s_probes = nullptr;
-        free(s_dhits);  s_dhits = nullptr;
-        return false;
-    }
-    if (esp_now_init() != ESP_OK) {
-        free(s_aps);    s_aps = nullptr;
-        free(s_zbs);    s_zbs = nullptr;
-        free(s_pmkids); s_pmkids = nullptr;
-        free(s_hss);    s_hss = nullptr;
-        free(s_stas);   s_stas = nullptr;
-        free(s_probes); s_probes = nullptr;
-        free(s_dhits);  s_dhits = nullptr;
-        return false;
-    }
-    esp_now_register_recv_cb(on_recv);
 
-    /* Broadcast peer for sending HELLOs if we want. */
-    if (!esp_now_is_peer_exist(BROADCAST_MAC)) {
-        esp_now_peer_info_t pi = {};
-        memcpy(pi.peer_addr, BROADCAST_MAC, 6);
-        esp_now_add_peer(&pi);
+    if (esp_now_init() == ESP_OK) {
+        esp_now_register_recv_cb(on_recv);
+        if (!esp_now_is_peer_exist(BROADCAST_MAC)) {
+            esp_now_peer_info_t pi = {};
+            memcpy(pi.peer_addr, BROADCAST_MAC, 6);
+            esp_now_add_peer(&pi);
+        }
+        s_espnow_up = true;
+    } else if (!wired_online) {
+        free_result_buffers();
+        return false;
     }
+
     s_started = true;
     return true;
 }
 
 void c5_stop(void)
 {
-    if (!s_started) return;
-    esp_now_deinit();
+    if (!s_started && !s_buffers_up && !c5_uart_is_online()) return;
+    c5_uart_stop();
+    if (s_espnow_up) {
+        esp_now_deinit();
+        s_espnow_up = false;
+    }
     c5_clear_results();
-    free(s_aps);    s_aps = nullptr;
-    free(s_zbs);    s_zbs = nullptr;
-    free(s_pmkids); s_pmkids = nullptr;
-    free(s_hss);    s_hss = nullptr;
-    free(s_stas);   s_stas = nullptr;
-    free(s_probes); s_probes = nullptr;
-    free(s_dhits);  s_dhits = nullptr;
+    portENTER_CRITICAL(&s_mux);
+    s_peer_n = 0;
+    portEXIT_CRITICAL(&s_mux);
+    free_result_buffers();
     s_started = false;
 }
 
@@ -435,6 +683,9 @@ static void evict_locked(void)
 {
     uint32_t now = millis();
     for (int i = s_peer_n - 1; i >= 0; --i) {
+        /* Wired Scout Cap presence is authoritatively managed by c5_uart
+         * (fast synchronous recheck after >=20 s idle + keepalive teardown). */
+        if (is_uart_sentinel_mac(s_peers[i].mac)) continue;
         if (now - s_peers[i].last_seen > 30000) {
             s_peers[i] = s_peers[s_peer_n - 1];
             s_peer_n--;
@@ -444,6 +695,7 @@ static void evict_locked(void)
 
 bool c5_any_online(void)
 {
+    service_uart_backend(true);
     portENTER_CRITICAL(&s_mux);
     evict_locked();
     bool r = s_peer_n > 0;
@@ -453,6 +705,7 @@ bool c5_any_online(void)
 
 int c5_peer_count(void)
 {
+    service_uart_backend(true);
     portENTER_CRITICAL(&s_mux);
     evict_locked();
     int n = s_peer_n;
@@ -462,6 +715,7 @@ int c5_peer_count(void)
 
 uint32_t c5_last_seen_ms(void)
 {
+    service_uart_backend(false);
     portENTER_CRITICAL(&s_mux);
     evict_locked();
     uint32_t best = 0;
@@ -496,7 +750,62 @@ const char *c5_peer_name(int idx)
 
 static uint16_t send_simple_cmd(uint8_t type, const uint8_t *extra, int extra_len)
 {
+    service_uart_backend(false);
+
+    /* Snapshot wireless peer MACs under lock (skip wired UART sentinel MAC). */
+    uint8_t macs[MAX_PEERS][6];
+    int count = 0;
+    portENTER_CRITICAL(&s_mux);
+    for (int i = 0; i < s_peer_n; ++i) {
+        if (is_uart_sentinel_mac(s_peers[i].mac)) continue;
+        memcpy(macs[count++], s_peers[i].mac, 6);
+    }
+    portEXIT_CRITICAL(&s_mux);
+
+    const bool wired_online = c5_uart_is_online();
+    bool wired_handled = false;
+    if (wired_online) {
+        if (c5_uart_supports_cmd(type)) {
+            switch (type) {
+            case C5_TYPE_CMD_PING:
+                wired_handled = c5_uart_send_ping();
+                break;
+            case C5_TYPE_CMD_STOP:
+                wired_handled = c5_uart_send_stop();
+                break;
+            case C5_TYPE_CMD_SCAN_5G: {
+                uint16_t dur = 300u;
+                if (extra && extra_len >= (int)sizeof(uint16_t)) {
+                    memcpy(&dur, extra, sizeof(uint16_t));
+                }
+                wired_handled = c5_uart_send_scan_5g(dur);
+                break;
+            }
+            case C5_TYPE_CMD_SCAN_2G:
+                wired_handled = c5_uart_send_scan_2g();
+                break;
+            default:
+                break;
+            }
+        } else if (count == 0) {
+            /* Wave 1 honest capability gate: unimplemented active / 15.4 command
+             * with no wireless TRIDENT peer must return 0 (no fake green). */
+            s_last_status_frames = 0;
+            return 0;
+        }
+    }
+
+    if (!wired_handled && (!s_espnow_up || (wired_online && count == 0))) {
+        return 0;
+    }
+
     uint16_t seq = s_next_seq++;
+    if (seq == 0u) seq = s_next_seq++;
+
+    if (!s_espnow_up || (wired_handled && count == 0)) {
+        return seq;
+    }
+
     c5_msg_t m = {};
     m.magic   = C5_MAGIC;
     m.version = C5_VERSION;
@@ -506,20 +815,7 @@ static uint16_t send_simple_cmd(uint8_t type, const uint8_t *extra, int extra_le
         memcpy(m.payload, extra, extra_len);
         m.payload_len = extra_len;
     }
-    /* Snapshot peer MACs under lock so we don't iterate concurrently
-     * with handle_hello adding/removing peers. */
-    uint8_t macs[MAX_PEERS][6];
-    int count;
-    portENTER_CRITICAL(&s_mux);
-    count = s_peer_n;
-    for (int i = 0; i < count; ++i) memcpy(macs[i], s_peers[i].mac, 6);
-    portEXIT_CRITICAL(&s_mux);
 
-    /* POS-AUDIT-273 / net-013: production builds skip the per-tick
-     * Serial.printf storm. send_simple_cmd is on the hot path of every
-     * C5 command — emitting 3-4 USB-CDC lines per call buffer-stalls
-     * the WiFi event task on busy CDC consumers and spams the bring-up
-     * console. POSEIDON_DEBUG_C5 keeps the lines for development. */
 #ifdef POSEIDON_DEBUG_C5
     wifi_mode_t mode_now = WIFI_MODE_NULL;
     esp_wifi_get_mode(&mode_now);
@@ -552,6 +848,10 @@ uint16_t c5_cmd_stop(void)   { return send_simple_cmd(C5_TYPE_CMD_STOP, nullptr,
 uint16_t c5_cmd_scan_5g(uint16_t duration_ms) {
     uint16_t d = duration_ms;
     return send_simple_cmd(C5_TYPE_CMD_SCAN_5G, (uint8_t *)&d, sizeof(d));
+}
+uint16_t c5_cmd_scan_2g(uint16_t duration_ms) {
+    uint16_t d = duration_ms;
+    return send_simple_cmd(C5_TYPE_CMD_SCAN_2G, (uint8_t *)&d, sizeof(d));
 }
 uint16_t c5_cmd_scan_zb(uint8_t channel) {
     return send_simple_cmd(C5_TYPE_CMD_SCAN_ZB, &channel, 1);
@@ -681,27 +981,27 @@ uint16_t c5_cmd_ciw(uint8_t channel, uint16_t duration_ms,
 int c5_stas(c5_sta_t *out, int max)
 {
     portENTER_CRITICAL(&s_mux);
-    int n = s_sta_n < max ? s_sta_n : max;
-    if (out && n > 0) memcpy(out, s_stas, n * sizeof(c5_sta_t));
-    int total = s_sta_n;
+    int total = s_stas ? s_sta_n : 0;
+    int n = total < max ? total : max;
+    if (out && n > 0 && s_stas) memcpy(out, s_stas, n * sizeof(c5_sta_t));
     portEXIT_CRITICAL(&s_mux);
     return out ? n : total;
 }
 int c5_probes(c5_probe_t *out, int max)
 {
     portENTER_CRITICAL(&s_mux);
-    int n = s_probe_n < max ? s_probe_n : max;
-    if (out && n > 0) memcpy(out, s_probes, n * sizeof(c5_probe_t));
-    int total = s_probe_n;
+    int total = s_probes ? s_probe_n : 0;
+    int n = total < max ? total : max;
+    if (out && n > 0 && s_probes) memcpy(out, s_probes, n * sizeof(c5_probe_t));
     portEXIT_CRITICAL(&s_mux);
     return out ? n : total;
 }
 int c5_deauth_hits(c5_deauth_hit_t *out, int max)
 {
     portENTER_CRITICAL(&s_mux);
-    int n = s_dhit_n < max ? s_dhit_n : max;
-    if (out && n > 0) memcpy(out, s_dhits, n * sizeof(c5_deauth_hit_t));
-    int total = s_dhit_n;
+    int total = s_dhits ? s_dhit_n : 0;
+    int n = total < max ? total : max;
+    if (out && n > 0 && s_dhits) memcpy(out, s_dhits, n * sizeof(c5_deauth_hit_t));
     portEXIT_CRITICAL(&s_mux);
     return out ? n : total;
 }
@@ -716,37 +1016,38 @@ bool c5_spectrum_get(c5_spectrum_t *out)
 
 int c5_aps(c5_ap_t *out, int max)
 {
+    service_uart_backend(false);
     portENTER_CRITICAL(&s_mux);
-    int n = s_ap_n < max ? s_ap_n : max;
-    if (out && n > 0) memcpy(out, s_aps, n * sizeof(c5_ap_t));
-    int total = s_ap_n;
+    int n = (s_aps && s_ap_n < max) ? s_ap_n : (s_aps ? max : 0);
+    if (out && n > 0 && s_aps) memcpy(out, s_aps, n * sizeof(c5_ap_t));
+    int total = s_aps ? s_ap_n : 0;
     portEXIT_CRITICAL(&s_mux);
     return out ? n : total;
 }
 int c5_zbs(c5_zb_t *out, int max)
 {
     portENTER_CRITICAL(&s_mux);
-    int n = s_zb_n < max ? s_zb_n : max;
-    if (out && n > 0) memcpy(out, s_zbs, n * sizeof(c5_zb_t));
-    int total = s_zb_n;
+    int total = s_zbs ? s_zb_n : 0;
+    int n = total < max ? total : max;
+    if (out && n > 0 && s_zbs) memcpy(out, s_zbs, n * sizeof(c5_zb_t));
     portEXIT_CRITICAL(&s_mux);
     return out ? n : total;
 }
 int c5_pmkids(c5_pmkid_t *out, int max)
 {
     portENTER_CRITICAL(&s_mux);
-    int n = s_pmkid_n < max ? s_pmkid_n : max;
-    if (out && n > 0) memcpy(out, s_pmkids, n * sizeof(c5_pmkid_t));
-    int total = s_pmkid_n;
+    int total = s_pmkids ? s_pmkid_n : 0;
+    int n = total < max ? total : max;
+    if (out && n > 0 && s_pmkids) memcpy(out, s_pmkids, n * sizeof(c5_pmkid_t));
     portEXIT_CRITICAL(&s_mux);
     return out ? n : total;
 }
 int c5_hss(c5_hs_t *out, int max)
 {
     portENTER_CRITICAL(&s_mux);
-    int n = s_hs_n < max ? s_hs_n : max;
-    if (out && n > 0) memcpy(out, s_hss, n * sizeof(c5_hs_t));
-    int total = s_hs_n;
+    int total = s_hss ? s_hs_n : 0;
+    int n = total < max ? total : max;
+    if (out && n > 0 && s_hss) memcpy(out, s_hss, n * sizeof(c5_hs_t));
     portEXIT_CRITICAL(&s_mux);
     return out ? n : total;
 }

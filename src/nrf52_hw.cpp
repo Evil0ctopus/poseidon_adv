@@ -7,6 +7,7 @@
  * LoRa-1262, Hydra RF Cap, and C5 node. No pin conflicts.
  */
 #include "nrf52_hw.h"
+#include "c5_uart.h"
 #include "nrf52_led.h"
 
 /* UART2 — dedicated to the nRF52 link. UART1 is owned by the GPS
@@ -29,6 +30,7 @@ static bool s_up = false;
 bool NRF52Hardware::begin()
 {
     if (s_up) return true;
+    c5_uart_release();
 
     nrfSerial.begin(NRF52_BAUD, SERIAL_8N1, NRF52_UART_RX, NRF52_UART_TX);
 
